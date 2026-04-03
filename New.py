@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QStackedWidget, QMessageBox,
     QLineEdit, QSpinBox, QTableWidget, QTableWidgetItem,
     QGroupBox, QFrame, QAbstractItemView, QHeaderView,
-    QDialog, QDialogButtonBox
+    QDialog, QDialogButtonBox, QProgressBar
 )
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui  import QImage, QPixmap
@@ -474,7 +474,7 @@ class CameraView(QLabel):
 
         self.reload_db()
         if not self.labels or self.db_embs is None:
-            QMessageBox.warning(self, "Error", "Train model first.")
+            QMessageBox.warning(self, "Error", "Enroll Student First.")
             return
 
         attendance.reset()
@@ -612,6 +612,7 @@ class RegistrationMode(QWidget):
         super().__init__()
 
         self.camera = CameraView()
+        self.capture_running = False
 
         self.name  = QLineEdit()
         self.name.setPlaceholderText("Enter full name")
@@ -621,6 +622,19 @@ class RegistrationMode(QWidget):
         self.count.setRange(5, 100)
         self.count.setValue(20)
         self.count.setSuffix(" images")
+        self.count.valueChanged.connect(self.update_capture_feedback)
+
+        self.selected_count_label = QLabel()
+        self.selected_count_label.setObjectName("SectionHint")
+
+        self.capture_status = QLabel()
+        self.capture_status.setObjectName("SectionHint")
+
+        self.capture_progress = QProgressBar()
+        self.capture_progress.setRange(0, self.count.value())
+        self.capture_progress.setValue(0)
+        self.capture_progress.setFormat("%v / %m images")
+        self.capture_progress.setTextVisible(True)
 
         # QGroupBox layout (special3)
         form_box    = QGroupBox("Registration Controls")
@@ -635,10 +649,16 @@ class RegistrationMode(QWidget):
         form_layout.addWidget(self.pid)
         form_layout.addWidget(QLabel("Images Count"))
         form_layout.addWidget(self.count)
+        form_layout.addWidget(self.selected_count_label)
+        form_layout.addWidget(self.capture_status)
+        form_layout.addWidget(self.capture_progress)
 
         btn_cap = QPushButton("Capture")
         btn_trn = QPushButton("Train")
         btn_del = QPushButton("Delete All")
+        self.btn_cap = btn_cap
+        self.btn_trn = btn_trn
+        self.btn_del = btn_del
         btn_cap.setObjectName("PrimaryButton")
         btn_del.setObjectName("DangerButton")
         btn_cap.clicked.connect(self.capture)
@@ -681,7 +701,25 @@ class RegistrationMode(QWidget):
         layout.addWidget(video_panel, 2)
         layout.addWidget(right_panel, 1)
 
+        self.update_capture_feedback()
+
     # ────────────────────────────────────────────────────────────────────────
+
+    def update_capture_feedback(self):
+        total = self.count.value()
+        self.selected_count_label.setText(f"Selected: {total} images")
+        if not self.capture_running:
+            self.capture_status.setText(f"Ready to capture {total} images.")
+            self.capture_progress.setRange(0, total)
+            self.capture_progress.setValue(0)
+
+    def set_registration_controls_enabled(self, enabled):
+        self.name.setEnabled(enabled)
+        self.pid.setEnabled(enabled)
+        self.count.setEnabled(enabled)
+        self.btn_cap.setEnabled(enabled)
+        self.btn_trn.setEnabled(enabled)
+        self.btn_del.setEnabled(enabled)
 
     def capture(self):
         name = self.name.text().strip()
@@ -697,15 +735,44 @@ class RegistrationMode(QWidget):
         ids[name] = pid
         write_ids(ids)
 
-        for i in range(self.count.value()):
-            frame = self.camera.stream.read()
-            if frame is not None:
-                cv2.imwrite(f"{folder}/{i}.jpg", frame)
-                time.sleep(0.3)
+        total = self.count.value()
+        self.capture_running = True
+        self.capture_progress.setRange(0, total)
+        self.capture_progress.setValue(0)
+        self.capture_status.setText(f"Starting capture: 0 of {total} images saved.")
+        self.set_registration_controls_enabled(False)
+        QApplication.processEvents()
+
+        saved = 0
+        try:
+            for i in range(total):
+                frame = self.camera.stream.read()
+                if frame is not None:
+                    cv2.imwrite(f"{folder}/{i}.jpg", frame)
+                    saved += 1
+                    self.capture_progress.setValue(saved)
+                    self.capture_status.setText(
+                        f"Capturing image {saved} of {total}..."
+                    )
+                    QApplication.processEvents()
+                    time.sleep(0.3)
+        finally:
+            self.capture_running = False
+            self.set_registration_controls_enabled(True)
+            self.capture_progress.setValue(saved)
+            if saved == total:
+                self.capture_status.setText(
+                    f"Capture complete: {saved} of {total} images saved."
+                )
+            else:
+                self.capture_status.setText(
+                    f"Capture finished: {saved} of {total} images saved."
+                )
+            QApplication.processEvents()
 
         QMessageBox.information(
             self, "Done",
-            f"Captured {self.count.value()} images for {name}."
+            f"Captured {saved} images for {name}."
         )
 
     def train(self):
@@ -762,6 +829,14 @@ class RegistrationMode(QWidget):
                     os.remove(os.path.join(root, x))
                 for x in dirs:
                     os.rmdir(os.path.join(root, x))
+        for path in (
+            "embeddings/db_labels.json",
+            "embeddings/db_embeddings.npy",
+        ):
+            if os.path.exists(path):
+                os.remove(path)
+        self.camera.labels = []
+        self.camera.db_embs = None
         QMessageBox.information(self, "Done", "All user data deleted.")
 
 # =============================================================================
@@ -1048,6 +1123,16 @@ class MainWindow(QMainWindow):
         self.refresh_attendance_controls()
 
     def handle_stop_attendance(self):
+        if self.cam.recording:
+            choice = QMessageBox.question(
+                self,
+                "Stop Attendance",
+                "Are you sure you want to stop the current attendance session?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if choice != QMessageBox.Yes:
+                return
         self.cam.stop_attendance()
         self.refresh_attendance_controls()
 
@@ -1055,7 +1140,7 @@ class MainWindow(QMainWindow):
         running = self.cam.recording
         self.att_start_btn.setEnabled(not running)
         self.att_stop_btn.setEnabled(running)
-        self.att_start_btn.setText("Attendance Running" if running else "Start Attendance")
+        self.att_start_btn.setText("Live Attendance" if running else "Start Attendance")
         self.att_stop_btn.setText("Stop and Save" if running else "Stop Attendance")
 
         if running and attendance.start_time is not None:
