@@ -48,7 +48,7 @@ from utils import (
 
 # Full RTSP URL of your IP camera.
 # cv2.VideoCapture(0) / any integer index is NEVER used anywhere in this file.
-CAM_SOURCE = "rtsp://admin:Asdfghjkl@192.168.101.6/cam/realmonitor?channel=1&subtype=1"
+CAM_SOURCE = "rtsp://admin:L2FA3F7B@10.62.84.2/cam/realmonitor?channel=1&subtype=1"
 CAMERA_CONFIG_PATH = "camera_config.json"
 
 EMAIL_SENDER   = "shwetachinchane@gmail.com"
@@ -823,21 +823,106 @@ class RegistrationMode(QWidget):
             )
 
     def delete_all(self):
-        if os.path.exists("data"):
-            for root, dirs, files in os.walk("data", topdown=False):
-                for x in files:
-                    os.remove(os.path.join(root, x))
-                for x in dirs:
-                    os.rmdir(os.path.join(root, x))
+        if self.capture_running:
+            QMessageBox.warning(
+                self,
+                "Reset Blocked",
+                "Wait for the current capture to finish before deleting users."
+            )
+            return
+
+        main_window = self.window()
+        attendance_view = getattr(main_window, "cam", None)
+        if attendance_view is not None and attendance_view.recording:
+            QMessageBox.warning(
+                self,
+                "Reset Blocked",
+                "Stop the active attendance session before deleting users."
+            )
+            return
+
+        choice = QMessageBox.question(
+            self,
+            "Delete Registered Users",
+            "This will permanently delete:\n"
+            "• captured dataset images\n"
+            "• saved PID mappings\n"
+            "• trained embedding files\n\n"
+            "Attendance history in recordings, sessions, and snapshots will be kept.\n\n"
+            "Do you want to continue?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if choice != QMessageBox.Yes:
+            return
+
+        failures = []
+
+        def remove_tree_contents(root_path):
+            if not os.path.exists(root_path):
+                return
+            for root, dirs, files in os.walk(root_path, topdown=False):
+                for name in files:
+                    path = os.path.join(root, name)
+                    try:
+                        os.remove(path)
+                    except Exception as exc:
+                        failures.append(f"{path}: {exc}")
+                for name in dirs:
+                    path = os.path.join(root, name)
+                    try:
+                        os.rmdir(path)
+                    except Exception as exc:
+                        failures.append(f"{path}: {exc}")
+
+        remove_tree_contents("data")
+
         for path in (
             "embeddings/db_labels.json",
             "embeddings/db_embeddings.npy",
+            "temp_graph.png",
         ):
             if os.path.exists(path):
-                os.remove(path)
+                try:
+                    os.remove(path)
+                except Exception as exc:
+                    failures.append(f"{path}: {exc}")
+
+        os.makedirs("data/dataset", exist_ok=True)
+        os.makedirs("embeddings", exist_ok=True)
+
         self.camera.labels = []
         self.camera.db_embs = None
-        QMessageBox.information(self, "Done", "All user data deleted.")
+
+        if attendance_view is not None:
+            attendance_view.labels = []
+            attendance_view.db_embs = None
+            attendance_view.recording = False
+            if attendance_view.writer:
+                attendance_view.writer.release()
+                attendance_view.writer = None
+
+        attendance.reset()
+        self.name.clear()
+        self.pid.clear()
+        self.capture_running = False
+        self.update_capture_feedback()
+
+        if failures:
+            QMessageBox.warning(
+                self,
+                "Delete Completed With Issues",
+                "Registered users were cleared, but some files could not be removed:\n\n"
+                + "\n".join(failures[:10])
+            )
+            return
+
+        QMessageBox.information(
+            self,
+            "Delete Complete",
+            "Registered users, PID mappings, and embeddings were deleted.\n"
+            "Attendance history was kept."
+        )
 
 # =============================================================================
 #  ANALYTICS MODE  (special3: QTableWidget + matplotlib graph, extended cols)
